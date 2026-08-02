@@ -1,0 +1,16 @@
+# Legacy single project package prefix.
+project-package = "com.cloudmall"
+# Multiple project package prefixes take precedence when configured.
+project-packages = [
+    "com.cloudmall.*",
+    "com.custom.*",
+    "com.myJavaTeam.*",
+]
+# Number of spaces per indentation level.
+indent-size = 4
+# Independent line width for formatted method Javadocs.
+javadoc-line-width = 100
+source-dirs = [
+    "src/main/java",
+    "src/test/java",
+]
