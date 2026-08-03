@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use tomatos_java_style::checker::check_source;
 use tomatos_java_style::config::{Config, ConfigError, find_nearest_config};
-use tomatos_java_style::diagnostic::Diagnostic;
+use tomatos_java_style::diagnostic::{Diagnostic, print_diagnostic};
 use tomatos_java_style::formatter::format_source;
 use tomatos_java_style::project::{
     ProcessOptions, RunMode, diagnostic_from_format_error, discover_inputs, process_files,
@@ -27,16 +27,17 @@ struct Cli {
 enum Command {
     /// Format Java files in place, or read stdin when the path is '-'.
     Format(Options),
-    /// Check formatting and mechanically checkable code-style.md rules.
+    /// Check formatting and mechanically checkable built-in rules.
     Check(Options),
 }
 
 #[derive(Debug, clap::Args)]
 struct Options {
-    /// Files or directories. With no paths, source-dirs from jstyle.toml are used.
+    /// Files or directories. With no paths, source-dirs from jstyle.toml are
+    /// used (supports `*` wildcards); empty source-dirs auto-discover src/main/java.
     #[arg(value_name = "PATH")]
     paths: Vec<PathBuf>,
-    /// Override project-package from jstyle.toml.
+    /// Override the first project-package prefix from jstyle.toml.
     #[arg(long)]
     project_package: Option<String>,
     /// Number of spaces per indentation level.
@@ -242,9 +243,5 @@ fn print_format_summary(summary: &tomatos_java_style::project::RunSummary, json:
 }
 
 fn print_error(json: bool, diagnostic: Diagnostic) {
-    if json {
-        println!("{}", diagnostic.to_json());
-    } else {
-        eprintln!("{diagnostic}");
-    }
+    print_diagnostic(&diagnostic, json);
 }

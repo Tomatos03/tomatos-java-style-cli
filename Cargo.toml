@@ -2,7 +2,7 @@
 name = "tomatos-java-style"
 version = "0.1.0"
 edition = "2024"
-description = "A deterministic Java formatter and style checker based on code-style.md"
+description = "A deterministic Java formatter and style checker built on tree-sitter-java"
 license = "MIT"
 autobins = false
 
@@ -18,4 +18,3 @@ thiserror = "2.0"
 toml = "0.8"
 tree-sitter = "0.24"
 tree-sitter-java = "0.23"
-

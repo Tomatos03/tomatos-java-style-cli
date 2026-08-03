@@ -25,4 +25,11 @@ import static com.myJavaTeam.z.Util.Z;
  * docs
  */
 class A {
+    List<String> items = emptyList();
+    B b = new B();
+    Z z;
+    A a;
+    X x;
+    @Nullable
+    String label;
 }

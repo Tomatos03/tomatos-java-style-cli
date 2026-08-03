@@ -8,8 +8,10 @@ project-packages = [
 ]
 # Number of spaces per indentation level.
 indent-size = 4
-# Independent line width for formatted method Javadocs.
-javadoc-line-width = 100
+# Max content characters per line for formatted method Javadocs.
+javadoc-content-width = 100
+# 无路径执行时扫描的源码根目录；支持 `*` 通配（匹配单层目录名）。
+# 缺省（空数组）时自动发现配置目录下所有 src/main/java。
 source-dirs = [
     "src/main/java",
     "src/test/java",

@@ -26,10 +26,22 @@ pub(super) enum Doc {
         op: String,
         right: Box<Doc>,
     },
+    /// 三元表达式：整行放不下时 `?`/`:` 前置断行，续行平铺到语句缩进 + 2×indent。
+    TernaryOp {
+        condition: Box<Doc>,
+        then: Box<Doc>,
+        else_: Box<Doc>,
+    },
     /// `.name` 前的换行兜底（行超宽时断开），rest 随其后。
     Dot {
         name: String,
         rest: Box<Doc>,
+    },
+    /// if 条件：复合二元条件超宽时 `(` 后换行，条件置于 `()` 之内；
+    /// 首个操作数在语句缩进 + 2×indent 列，续行操作符列 = `(` 之后列 + 2×indent，
+    /// `)` 与语句（`}`/`i`）同列。
+    IfCondition {
+        cond: Box<Doc>,
     },
     LineComment(String),
     BlockComment(String),
@@ -39,6 +51,8 @@ pub(super) enum Doc {
 pub(super) struct ChainDoc {
     pub head: Box<Doc>,
     pub links: Vec<ChainLink>,
+    /// 调用数 ≤ 2 的链：整链能同行则保持单行，否则优先在链点处换行。
+    pub compact: bool,
     pub mixed: bool,
 }
 
@@ -119,20 +133,25 @@ impl Layout {
                     self.render_binary(doc);
                 }
             }
-            Doc::Dot { name, rest } => {
-                let name_width = 1 + name.chars().count();
-                // 仅当接收者本身能放下、加上 `.成员` 才超宽时拆行；
-                // 接收者已超宽时拆 `.成员` 无收益，保持整体并允许超限。
-                if self.col + name_width > self.width
-                    && self.col > self.indent
-                    && self.col <= self.width
-                {
-                    self.newline();
+            Doc::TernaryOp {
+                condition,
+                then,
+                else_,
+            } => {
+                if flat {
+                    self.render_ternary_inline(condition, then, else_);
+                } else {
+                    self.render_ternary(condition, then, else_);
                 }
+            }
+            Doc::Dot { name, rest } => {
+                // `.成员` 永不兜底断行：超宽时保持整体（避免把 `接收者.成员` 拆散），
+                // 链式调用换行由 Doc::Chain 负责。
                 self.push_text(".");
                 self.push_text(name);
                 self.render(rest, flat);
             }
+            Doc::IfCondition { cond } => self.render_if_condition(cond),
             Doc::LineComment(text) => {
                 if self.col > self.indent {
                     self.push_text(" ");
@@ -153,6 +172,31 @@ impl Layout {
                 }
             }
         }
+    }
+
+    /// if 条件排版：`(cond)` 放得下或非复合二元时保持原样；
+    /// 复合二元条件超宽时在 `(` 后换行，首个操作数位于语句缩进 + 2×indent 列，
+    /// 续行操作符列 = `(` 之后列 + 2×indent，`)` 与语句（`}`/`i`）同列。
+    fn render_if_condition(&mut self, cond: &Doc) {
+        self.push_text("(");
+        let is_compound = matches!(cond, Doc::BinaryOp { .. }) && !is_single_operation_binary(cond);
+        let remaining = self.width.saturating_sub(self.col);
+        if !is_compound || flat_width(cond) < remaining {
+            self.render(cond, true);
+            self.push_text(")");
+            return;
+        }
+        let saved_indent = self.indent;
+        let saved_base = self.binary_base;
+        let base = self.col; // `(` 之后的列，续行操作符列 = base + 2×indent
+        self.binary_base = Some(base);
+        self.indent = saved_indent + self.indent_size * 2;
+        self.newline();
+        self.render(cond, false);
+        self.indent = saved_indent;
+        self.newline();
+        self.push_text(")");
+        self.binary_base = saved_base;
     }
 
     fn render_chain(&mut self, chain: &ChainDoc) {
@@ -177,13 +221,44 @@ impl Layout {
             .collect();
         let first_dot_col = self.col + head_width;
         let remaining = self.width.saturating_sub(self.col);
+        let saved_indent = self.indent;
+        if std::env::var("JSTYLE_DEBUG_CHAIN").is_ok() {
+            eprintln!(
+                "chain: col={} indent={} head={} links={:?} first_dot_col={} remaining={} compact={}",
+                self.col,
+                self.indent,
+                head_width,
+                links_width,
+                first_dot_col,
+                remaining,
+                chain.compact
+            );
+        }
+        if chain.compact {
+            self.render_compact_chain(chain, first_dot_col, remaining);
+            self.indent = saved_indent;
+            return;
+        }
+        // 泛型调用头（`Wrappers.<T>name(...)` 由 plain_invocation_doc 输出为顶层含
+        // 纯文本 `.` 的 Concat）自带接收者点：链调用统一换行，并与该内部首点列对齐
+        // （“点对齐从 Wrappers 之后的 `.` 统一推起”）。
+        if let Some(offset) = top_level_first_dot_offset(&chain.head) {
+            let column = self.col + offset;
+            self.render(&chain.head, true);
+            self.indent = column;
+            for link in &chain.links {
+                self.newline();
+                self.render_link(link, false);
+            }
+            self.indent = saved_indent;
+            return;
+        }
         let first_line_overflows = head_width + links_width[0] > remaining;
         let link_lines_overflow = links_width
             .iter()
             .enumerate()
             .skip(1)
             .any(|(_index, width)| first_dot_col + *width > self.width);
-        let saved_indent = self.indent;
         if first_line_overflows || link_lines_overflow {
             // 每次调用独立风格：接收者留在首行，链调用从下一行起，列 = 语句起始列 + 2*indent，
             // 且不超过 链首点列 - 1。
@@ -192,7 +267,7 @@ impl Layout {
             self.indent = column;
             for link in &chain.links {
                 self.newline();
-                self.render_link(link, true);
+                self.render_link(link, false);
             }
         } else {
             // 对齐风格：链首调用与接收者同行，其余调用对齐链首点的列。
@@ -202,10 +277,44 @@ impl Layout {
                 if index > 0 {
                     self.newline();
                 }
-                self.render_link(link, true);
+                self.render_link(link, false);
             }
         }
         self.indent = saved_indent;
+    }
+
+    /// 调用数 ≤ 2 的链：整链能同行（含参数平排）时保持单行；否则按链式对齐展开——
+    /// 接收者为首（链点 == 2）时首调用与接收者同行，参数跨行或后续调用均对齐链首点的列；
+    /// 接收者本身是完整调用（链点 == 1，如 `Wrappers.<T>lambdaQuery().eq(...)`）时
+    /// 首调用独占首行，链调用从下一行起。
+    fn render_compact_chain(&mut self, chain: &ChainDoc, first_dot_col: usize, remaining: usize) {
+        if chain_flat_width(chain) <= remaining && !chain_has_forced_break(chain) {
+            self.render(&chain.head, true);
+            for link in &chain.links {
+                self.render_link(link, true);
+            }
+            return;
+        }
+        if chain.links.len() == 2 {
+            // 接收者 + 首调用同行；参数跨行或后续调用均对齐链首点的列。
+            self.render(&chain.head, true);
+            self.indent = first_dot_col;
+            for (index, link) in chain.links.iter().enumerate() {
+                if index > 0 {
+                    self.newline();
+                }
+                self.render_link(link, false);
+            }
+        } else {
+            // 首调用独占首行，链调用列 = 语句起始列 + 2*indent（不超过 链首点列 - 1）。
+            let column = (self.indent + self.indent_size * 2).min(first_dot_col.saturating_sub(1));
+            self.render(&chain.head, true);
+            self.indent = column;
+            for link in &chain.links {
+                self.newline();
+                self.render_link(link, false);
+            }
+        }
     }
 
     fn render_link(&mut self, link: &ChainLink, flat: bool) {
@@ -231,6 +340,12 @@ impl Layout {
     }
 
     fn render_binary(&mut self, doc: &Doc) {
+        // 单一运算（左右操作数均非二元表达式）永不拆行：即使超过行宽也保持原样，
+        // 例如 `if (matched == null)`、`header != null`。
+        if is_single_operation_binary(doc) {
+            self.render_binary_inline(doc);
+            return;
+        }
         let remaining = self.width.saturating_sub(self.col);
         if flat_width(doc) <= remaining {
             self.render_binary_inline(doc);
@@ -264,6 +379,36 @@ impl Layout {
         }
         self.indent = saved_indent;
         self.binary_base = saved_base;
+    }
+
+    fn render_ternary_inline(&mut self, condition: &Doc, then: &Doc, else_: &Doc) {
+        self.render(condition, true);
+        self.push_text(" ? ");
+        self.render(then, true);
+        self.push_text(" : ");
+        self.render(else_, true);
+    }
+
+    /// 整行放不下时 `?`/`:` 前置断行，续行平铺到语句缩进 + 2×indent。
+    fn render_ternary(&mut self, condition: &Doc, then: &Doc, else_: &Doc) {
+        let remaining = self.width.saturating_sub(self.col);
+        if flat_width(condition) + 3 + flat_width(then) + 3 + flat_width(else_) <= remaining {
+            self.render_ternary_inline(condition, then, else_);
+            return;
+        }
+        let cont = self.indent + self.indent_size * 2;
+        let saved_indent = self.indent;
+        self.indent = cont;
+        self.render(condition, false);
+        self.newline();
+        self.push_text("?");
+        self.push_text(" ");
+        self.render(then, false);
+        self.newline();
+        self.push_text(":");
+        self.push_text(" ");
+        self.render(else_, false);
+        self.indent = saved_indent;
     }
 
     fn render_binary_operand(&mut self, operand: &Doc) {
@@ -313,7 +458,9 @@ fn fits(doc: &Doc, remaining: usize) -> bool {
         Doc::Group { doc, .. } => fits(doc, remaining),
         Doc::Chain(chain) => chain_flat_width(chain) <= remaining,
         Doc::BinaryOp { .. } => flat_width(doc) <= remaining,
+        Doc::TernaryOp { .. } => flat_width(doc) <= remaining,
         Doc::Dot { name, rest } => 1 + name.chars().count() + flat_width(rest) <= remaining,
+        Doc::IfCondition { cond } => flat_width(cond) + 2 <= remaining,
         Doc::LineComment(text) | Doc::BlockComment(text) => text.chars().count() <= remaining,
     }
 }
@@ -331,9 +478,38 @@ pub(super) fn flat_width(doc: &Doc) -> usize {
         Doc::BinaryOp { left, op, right } => {
             flat_width(left) + 1 + op.chars().count() + 1 + flat_width(right)
         }
+        Doc::TernaryOp {
+            condition,
+            then,
+            else_,
+        } => flat_width(condition) + 3 + flat_width(then) + 3 + flat_width(else_),
         Doc::Dot { name, rest } => 1 + name.chars().count() + flat_width(rest),
+        Doc::IfCondition { cond } => flat_width(cond) + 2,
         Doc::LineComment(text) | Doc::BlockComment(text) => text.chars().count(),
     }
+}
+
+/// doc 中是否存在强制展开的 Group（即使平排上下文也会跨行）。
+pub(super) fn has_forced_break(doc: &Doc) -> bool {
+    match doc {
+        Doc::Group { doc, force_break } => *force_break || has_forced_break(doc),
+        Doc::Concat(docs) => docs.iter().any(has_forced_break),
+        Doc::Indent(inner) => has_forced_break(inner),
+        Doc::Chain(chain) => chain_has_forced_break(chain),
+        Doc::BinaryOp { left, right, .. } => has_forced_break(left) || has_forced_break(right),
+        Doc::TernaryOp {
+            condition,
+            then,
+            else_,
+        } => has_forced_break(condition) || has_forced_break(then) || has_forced_break(else_),
+        Doc::Dot { rest, .. } => has_forced_break(rest),
+        Doc::IfCondition { cond } => has_forced_break(cond),
+        _ => false,
+    }
+}
+
+fn chain_has_forced_break(chain: &ChainDoc) -> bool {
+    has_forced_break(&chain.head) || chain.links.iter().any(|link| has_forced_break(&link.rest))
 }
 
 /// 收集二元表达式的最外层同运算符左结合链，返回 (操作数, 操作符)。
@@ -375,4 +551,59 @@ fn chain_flat_width(chain: &ChainDoc) -> usize {
             .iter()
             .map(|link| 1 + link.name.chars().count() + flat_width(&link.rest))
             .sum::<usize>()
+}
+
+/// 泛型调用头（如 `Wrappers.<T>name(...)`）顶层第一个 `.` 的平铺偏移。
+/// 仅当 head 顶层 Concat 含纯文本 `.` 时返回 Some（泛型调用由 plain_invocation_doc
+/// 以 `Text(".")` 输出）；普通接收者 / `foo()` / `foo.bar` 的 head 结构不含顶层
+/// 纯文本 `.`，返回 None，不影响既有链式排版。
+fn top_level_first_dot_offset(doc: &Doc) -> Option<usize> {
+    let docs = match doc {
+        Doc::Concat(docs) => docs,
+        _ => return None,
+    };
+    let mut offset = 0;
+    for child in docs {
+        if let Doc::Text(text) = child {
+            if text == "." {
+                return Some(offset);
+            }
+            offset += text.chars().count();
+        } else {
+            offset += flat_width(child);
+        }
+    }
+    None
+}
+
+/// 二元表达式是否为“单一运算”：左右操作数均不包含二元表达式
+/// （含括号包裹的复合子表达式，例如 `a && (b || c)` 不是单一运算）。
+/// 单一运算的二元表达式永不拆行（即使超过行宽也保持原样）。
+pub(super) fn is_single_operation_binary(doc: &Doc) -> bool {
+    if let Doc::BinaryOp { left, right, .. } = doc {
+        !contains_binary(left) && !contains_binary(right)
+    } else {
+        false
+    }
+}
+
+/// doc 中是否包含二元表达式（递归穿过括号/分组/缩进/链式/三元）。
+fn contains_binary(doc: &Doc) -> bool {
+    match doc {
+        Doc::BinaryOp { .. } => true,
+        Doc::Concat(docs) => docs.iter().any(contains_binary),
+        Doc::Group { doc, .. } | Doc::Indent(doc) => contains_binary(doc),
+        Doc::Chain(chain) => {
+            contains_binary(&chain.head)
+                || chain.links.iter().any(|link| contains_binary(&link.rest))
+        }
+        Doc::TernaryOp {
+            condition,
+            then,
+            else_,
+        } => contains_binary(condition) || contains_binary(then) || contains_binary(else_),
+        Doc::Dot { rest, .. } => contains_binary(rest),
+        Doc::IfCondition { cond } => contains_binary(cond),
+        _ => false,
+    }
 }

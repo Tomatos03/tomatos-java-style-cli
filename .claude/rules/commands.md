@@ -9,68 +9,72 @@ paths:
 ## Build
 
 ```bash
-# Check compilation (fast, no binary)
-cargo check
-
-# Debug build
-cargo build
-
-# Release build
-cargo build --release
+cargo check              # fast compile check, no binary
+cargo build              # debug build
+cargo build --release    # release build
 ```
 
 ## Testing
 
 ```bash
-# Run all tests
-cargo test
+cargo test                    # everything
+cargo test golden             # golden fixtures only
+cargo test cli                # CLI integration tests only
+cargo test <test_name>        # a single test
+cargo test -- --nocapture     # show stdout
+```
 
-# Run a single test
-cargo test <test_name>
+## Code Quality
 
-# Run tests with output
-cargo test -- --nocapture
+Both must be clean before finishing a change:
 
-# Run golden tests only
-cargo test golden
-
-# Run CLI integration tests only
-cargo test cli
+```bash
+cargo fmt --all -- --check    # verify Rust formatting
+cargo fmt --all               # apply it
+cargo clippy --all-targets    # must pass with zero warnings
 ```
 
 ## Running the CLI
 
 ```bash
-# Format files in a directory
+# Format files in place
 cargo run -- format src/main/java
-
-# Format specific files/directories
 cargo run -- format SomeFile.java SomeDir/
 
-# Format from stdin
+# No paths: use source-dirs from the nearest jstyle.toml
+cargo run -- format
+
+# stdin → stdout (no summary written)
 cat Example.java | cargo run -- format -- -
 
-# Check formatting and rules
+# Check formatting and rules (never writes files)
 cargo run -- check src/main/java
-
-# Check with JSON diagnostics
 cargo run -- check --message-format json src/main/java
 
-# Install as global command
+# Overrides
+cargo run -- format --indent-size 2 --jobs 4 src/main/java
+
+# Install globally
 cargo install --path .
 jstyle format src/main/java
 ```
 
-## Code Quality
+## Output and Exit Codes
 
-```bash
-# Check formatting of Rust source
-cargo fmt --all -- --check
+| Code | Meaning |
+|------|---------|
+| `0` | clean |
+| `1` | violations found, or files would change in `check` |
+| `2` | error (bad config, unreadable input, syntax error, no inputs found) |
 
-# Auto-format Rust source
-cargo fmt --all
-```
+`format` prints a summary like `formatted 3, unchanged 1, skipped 1` to
+**stderr**; with `--message-format json` it prints a JSON line to **stdout**
+instead. Text diagnostics go to stderr, JSON diagnostics to stdout.
+
+A file that fails to parse is skipped and left untouched; the batch continues
+and the run still exits non-zero.
 
 ## Environment Note
 
-If crates.io is inaccessible, prepare a Cargo cache beforehand before running `cargo check` or `cargo test`.
+If crates.io is inaccessible, prepare a Cargo cache before running
+`cargo check` or `cargo test`.

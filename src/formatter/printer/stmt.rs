@@ -4,7 +4,7 @@ use tree_sitter::Node;
 
 use super::Printer;
 use super::decl::join_parts;
-use super::layout::Doc;
+use super::layout::{Doc, is_single_operation_binary};
 use super::print::{brace_block, children, node_text, print_node, push_spaced};
 
 pub(super) fn print_stmt(node: Node<'_>, ctx: &Printer<'_>) -> Option<Doc> {
@@ -84,11 +84,35 @@ fn if_doc(node: Node<'_>, ctx: &Printer<'_>) -> Option<Doc> {
         match child.kind() {
             "if" => {}
             "else" => docs.push(Doc::Text(" else ".to_owned())),
-            "parenthesized_expression" => docs.push(print_node(child, ctx)?),
+            "parenthesized_expression" => docs.push(if_condition_doc(child, ctx)?),
             _ => push_spaced(&mut docs, print_node(child, ctx)?),
         }
     }
     Some(Doc::Concat(docs))
+}
+
+/// if 条件：复合二元条件超宽时 `(` 后换行、条件置于 `()` 之内，`)` 换行与语句对齐
+/// （与 `}`/`i` 同列）；单一运算或非二元条件保持 `(cond)` 原样不拆行
+/// （例如 `if (matched == null)`）。
+fn if_condition_doc(node: Node<'_>, ctx: &Printer<'_>) -> Option<Doc> {
+    let mut cond: Option<Doc> = None;
+    for child in children(node, ctx) {
+        if matches!(child.kind(), "(" | ")") {
+            continue;
+        }
+        cond = Some(print_node(child, ctx)?);
+    }
+    let cond = cond?;
+    if matches!(&cond, Doc::BinaryOp { .. }) && !is_single_operation_binary(&cond) {
+        return Some(Doc::IfCondition {
+            cond: Box::new(cond),
+        });
+    }
+    Some(Doc::Concat(vec![
+        Doc::Text("(".to_owned()),
+        cond,
+        Doc::Text(")".to_owned()),
+    ]))
 }
 
 fn for_doc(node: Node<'_>, ctx: &Printer<'_>) -> Option<Doc> {
@@ -390,7 +414,7 @@ fn return_doc(node: Node<'_>, ctx: &Printer<'_>) -> Option<Doc> {
 }
 
 fn keyword_label_doc(node: Node<'_>, ctx: &Printer<'_>, keyword: &str) -> Option<Doc> {
-    let mut docs = vec![Doc::Text(format!("{keyword}"))];
+    let mut docs = vec![Doc::Text(keyword.to_string())];
     for child in children(node, ctx) {
         match child.kind() {
             ";" => docs.push(Doc::Text(";".to_owned())),

@@ -5,8 +5,9 @@ use tree_sitter::Node;
 use super::Printer;
 use super::comment::comment_doc;
 use super::decl::join_parts;
-use super::layout::{ChainDoc, ChainLink, Doc, flat_width};
-use super::print::{brace_block, named_children, node_text, push_spaced};
+use super::layout::{ChainDoc, ChainLink, Doc, flat_width, has_forced_break};
+use super::print::{brace_block, node_text, push_spaced};
+use crate::util::named_children;
 
 pub(super) fn print_expr(node: Node<'_>, ctx: &Printer<'_>) -> Option<Doc> {
     match node.kind() {
@@ -69,7 +70,7 @@ pub(super) fn print_expr(node: Node<'_>, ctx: &Printer<'_>) -> Option<Doc> {
 }
 
 fn scoped_identifier_doc(node: Node<'_>, ctx: &Printer<'_>) -> Option<Doc> {
-    let parts = named_children(node, ctx)
+    let parts = named_children(node)
         .into_iter()
         .map(|child| print_expr(child, ctx))
         .collect::<Option<Vec<_>>>()?;
@@ -96,10 +97,11 @@ fn field_access_doc(node: Node<'_>, ctx: &Printer<'_>) -> Option<Doc> {
 }
 
 fn method_invocation_doc(node: Node<'_>, ctx: &Printer<'_>) -> Option<Doc> {
-    if let Some((head, links)) = chain_from_node(node, ctx) {
+    if let Some((head, links, compact)) = chain_from_node(node, ctx) {
         return Some(Doc::Chain(Box::new(ChainDoc {
             head: Box::new(head),
             links,
+            compact,
             mixed: ctx.mixed_heads.contains(&node.id()),
         })));
     }
@@ -111,14 +113,24 @@ fn plain_invocation_doc(node: Node<'_>, ctx: &Printer<'_>) -> Option<Doc> {
     let name_text = node_text(name, ctx);
     let mut args: Option<Doc> = None;
     let mut type_args: Option<Doc> = None;
+    let mut has_arg_list = false;
     for child in children(node, ctx) {
         match child.kind() {
-            "argument_list" => args = argument_list_doc(child, ctx, 2),
+            "argument_list" => {
+                has_arg_list = true;
+                args = argument_list_doc(child, ctx, 2);
+            }
             "type_arguments" => type_args = Some(type_arguments_doc(child, ctx)),
             _ => {}
         }
     }
-    let args = args.unwrap_or_else(|| empty_args_doc(ctx));
+    // 参数列表存在但无法打印时必须向上报错（Unsupported），
+    // 绝不能静默替换为空 `()` 导致参数内容丢失。
+    let args = match (has_arg_list, args) {
+        (true, Some(doc)) => doc,
+        (true, None) => return None,
+        (false, _) => empty_args_doc(ctx),
+    };
     let mut parts = Vec::new();
     if let Some(object) = node.child_by_field_name("object") {
         parts.push(print_expr(object, ctx)?);
@@ -191,9 +203,10 @@ fn array_access_doc(node: Node<'_>, ctx: &Printer<'_>) -> Option<Doc> {
 }
 
 pub(super) fn array_initializer_doc(node: Node<'_>, ctx: &Printer<'_>) -> Option<Doc> {
-    let items = named_children(node, ctx)
+    let items = named_children(node)
         .into_iter()
-        .map(|child| print_expr(child, ctx))
+        // 注解数组元素可能是 annotation 等声明类节点，统一走 print_node。
+        .map(|child| super::print::print_node(child, ctx))
         .collect::<Option<Vec<_>>>()?;
     let mut joined = Vec::new();
     for (index, item) in items.into_iter().enumerate() {
@@ -338,23 +351,31 @@ fn update_doc(node: Node<'_>, ctx: &Printer<'_>) -> Option<Doc> {
 }
 
 fn ternary_doc(node: Node<'_>, ctx: &Printer<'_>) -> Option<Doc> {
-    let mut parts = Vec::new();
-    let mut index = 0;
+    let mut exprs = Vec::new();
+    let mut ops = Vec::new();
     for child in children(node, ctx) {
         match child.kind() {
-            "?" => parts.push(Doc::Text(" ? ".to_owned())),
-            ":" => parts.push(Doc::Text(": ".to_owned())),
-            _ => {
-                if index == 0 {
-                    parts.push(print_expr(child, ctx)?);
-                } else {
-                    parts.push(print_expr(child, ctx)?);
-                }
-                index += 1;
-            }
+            "?" => ops.push("?"),
+            ":" => ops.push(":"),
+            _ => exprs.push(print_expr(child, ctx)?),
         }
     }
-    Some(Doc::Concat(parts))
+    if exprs.len() == 3 && ops.len() == 2 {
+        let mut exprs = exprs.into_iter();
+        return Some(Doc::TernaryOp {
+            condition: Box::new(exprs.next().unwrap()),
+            then: Box::new(exprs.next().unwrap()),
+            else_: Box::new(exprs.next().unwrap()),
+        });
+    }
+    let mut docs = Vec::new();
+    for (index, part) in exprs.into_iter().enumerate() {
+        if index > 0 {
+            docs.push(Doc::Text(format!(" {} ", ops[index - 1])));
+        }
+        docs.push(part);
+    }
+    Some(Doc::Concat(docs))
 }
 
 fn assignment_doc(node: Node<'_>, ctx: &Printer<'_>) -> Option<Doc> {
@@ -397,7 +418,7 @@ fn lambda_doc(node: Node<'_>, ctx: &Printer<'_>) -> Option<Doc> {
 
 /// 无类型标注的 lambda 参数列表，如 `(a, b) -> ...`。
 fn inferred_parameters_doc(node: Node<'_>, ctx: &Printer<'_>) -> Option<Doc> {
-    let parts = named_children(node, ctx)
+    let parts = named_children(node)
         .into_iter()
         .map(|child| print_expr(child, ctx))
         .collect::<Option<Vec<_>>>()?;
@@ -418,6 +439,8 @@ fn method_reference_doc(node: Node<'_>, ctx: &Printer<'_>) -> Option<Doc> {
         match child.kind() {
             "::" => docs.push(Doc::Text("::".to_owned())),
             "type_arguments" => docs.push(type_arguments_doc(child, ctx)),
+            // 构造器引用 `Foo::new`：`new` 是匿名关键字节点，print_expr 不认识。
+            "new" => docs.push(Doc::Text("new".to_owned())),
             _ => docs.push(print_expr(child, ctx)?),
         }
     }
@@ -488,48 +511,53 @@ fn class_literal_doc(node: Node<'_>, ctx: &Printer<'_>) -> Option<Doc> {
 
 /// 链式调用收集：自最外层调用沿 object 链向下，收集“直接 `.name(`” 点。
 /// 直接点要求 `.` 之后紧跟方法名（`.<T>name(` 不算）。
-fn chain_from_node(node: Node<'_>, ctx: &Printer<'_>) -> Option<(Doc, Vec<ChainLink>)> {
+/// 返回 (接收者/首调用 doc, 链点, 是否调用数 ≤ 2 的紧凑链)。
+fn chain_from_node(node: Node<'_>, ctx: &Printer<'_>) -> Option<(Doc, Vec<ChainLink>, bool)> {
     let mut cursor = node;
-    let mut links = Vec::new();
-    loop {
+    // 先沿 object 链收集“直接 `.name(`” 链点对应的调用节点与方法名；调用数只有在
+    // 收集完成后才确定（决定是否紧凑排版）。
+    let mut dots: Vec<(Node<'_>, String)> = Vec::new();
+    // head_is_call：head 本身是完整调用（如 `Wrappers.<T>lambdaQuery()` / `foo()`）时为 true；
+    // 仅接收者（如 `receiver`）时为 false。
+    let (head, head_is_call) = loop {
         if let Some(name) = direct_dot(cursor, ctx) {
-            let mut rest = Vec::new();
-            for child in children(cursor, ctx) {
-                match child.kind() {
-                    "type_arguments" => rest.push(type_arguments_doc(child, ctx)),
-                    "argument_list" => rest.push(argument_list_doc(child, ctx, 2)?),
-                    _ => {}
-                }
-            }
-            links.push(ChainLink {
-                name,
-                rest: Box::new(Doc::Concat(rest)),
-            });
+            dots.push((cursor, name));
         }
         // 泛型方法调用 `.<T>name(` 不算直接链点，但调用本身必须保留：
         // 将整个调用（含接收者与类型参数）并入 head，避免调用被丢弃。
         if has_type_arguments(cursor) {
-            let head = plain_invocation_doc(cursor, ctx)?;
-            links.reverse();
-            // head 含一个调用，调用数 = 链点 + 1。
-            return (links.len() >= 2).then_some((head, links));
+            break (plain_invocation_doc(cursor, ctx)?, true);
         }
         match cursor.child_by_field_name("object") {
             Some(object) if object.kind() == "method_invocation" => cursor = object,
-            Some(object) => {
-                let head = print_expr(object, ctx)?;
-                links.reverse();
-                // 调用数 = 链点 + 接收者（接收者不是调用时不算）。仅调用数 ≥ 3 进入链式排版。
-                return (links.len() >= 3).then_some((head, links));
-            }
-            None => {
-                let head = plain_invocation_doc(cursor, ctx)?;
-                links.reverse();
-                // 接收者为裸调用（如 foo().bar().baz()），调用数 = 链点 + 1。
-                return (links.len() >= 2).then_some((head, links));
+            Some(object) => break (print_expr(object, ctx)?, false),
+            None => break (plain_invocation_doc(cursor, ctx)?, true),
+        }
+    };
+    dots.reverse();
+    // 进入链式排版的最低链点数：head 是完整调用时链点数 ≥ 1（调用数 ≥ 2），
+    // 仅接收者时链点数 ≥ 2（调用数 ≥ 2）。
+    let min_links = if head_is_call { 1 } else { 2 };
+    if dots.len() < min_links {
+        return None;
+    }
+    let compact = dots.len() == min_links;
+    let mut links = Vec::with_capacity(dots.len());
+    for (link_node, name) in dots.into_iter() {
+        let mut rest = Vec::new();
+        for child in children(link_node, ctx) {
+            match child.kind() {
+                "type_arguments" => rest.push(type_arguments_doc(child, ctx)),
+                "argument_list" => rest.push(argument_list_doc_chain(child, ctx, 2)?),
+                _ => {}
             }
         }
+        links.push(ChainLink {
+            name,
+            rest: Box::new(Doc::Concat(rest)),
+        });
     }
+    Some((head, links, compact))
 }
 
 fn has_type_arguments(node: Node<'_>) -> bool {
@@ -560,23 +588,48 @@ fn direct_dot(node: Node<'_>, ctx: &Printer<'_>) -> Option<String> {
 
 /// 参数列表（调用或声明）。levels 表示参数相对基准列的额外缩进层级（调用 = 2，方法声明 = 1）。
 pub(super) fn argument_list_doc(node: Node<'_>, ctx: &Printer<'_>, levels: usize) -> Option<Doc> {
-    let items = named_children(node, ctx)
+    let items = named_children(node)
         .into_iter()
         .map(|child| super::print::print_node(child, ctx))
         .collect::<Option<Vec<_>>>()?;
     Some(parens_group(items, ctx, levels))
 }
 
+/// 链式调用参数列表：多参数与普通调用一致（放不下时展开，`）` 对齐链点列）；
+/// 空参数列表恒为 `()`；单参数与多参数一致，放不下时展开参数列表。
+pub(super) fn argument_list_doc_chain(
+    node: Node<'_>,
+    ctx: &Printer<'_>,
+    levels: usize,
+) -> Option<Doc> {
+    let items = named_children(node)
+        .into_iter()
+        .map(|child| super::print::print_node(child, ctx))
+        .collect::<Option<Vec<_>>>()?;
+    if items.is_empty() {
+        return Some(Doc::Concat(vec![
+            Doc::Text("(".to_owned()),
+            Doc::Text(")".to_owned()),
+        ]));
+    }
+    Some(parens_group(items, ctx, levels))
+}
+
 pub(super) fn parens_group(items: Vec<Doc>, ctx: &Printer<'_>, levels: usize) -> Doc {
-    parens_group_inner(items, ctx, levels, true)
+    parens_group_inner(items, ctx, levels)
 }
 
-/// 方法/构造器声明参数：只按“平排宽度 > chain_argument_line_width”强制展开，不做 fits 判定。
+/// 方法/构造器声明参数：chain_argument_line_width 超限或整行放不下时展开；
+/// 展开后每个参数内部按需堆叠（注解单独一行、变量声明换行）。
 pub(super) fn parens_group_declaration(items: Vec<Doc>, ctx: &Printer<'_>, levels: usize) -> Doc {
-    parens_group_inner(items, ctx, levels, false)
+    parens_group_inner(items, ctx, levels)
 }
 
-fn parens_group_inner(items: Vec<Doc>, ctx: &Printer<'_>, levels: usize, use_fits: bool) -> Doc {
+fn parens_group_inner(items: Vec<Doc>, ctx: &Printer<'_>, levels: usize) -> Doc {
+    // 空参数列表恒为 `()`，绝不展开（即使行超宽也保持不变）。
+    if items.is_empty() {
+        return Doc::Text("()".to_owned());
+    }
     let args_doc = {
         let mut docs = Vec::new();
         for (index, item) in items.iter().enumerate() {
@@ -590,6 +643,8 @@ fn parens_group_inner(items: Vec<Doc>, ctx: &Printer<'_>, levels: usize, use_fit
     };
     let args_flat = flat_width(&args_doc);
     let force_break = args_flat > ctx.config.chain_argument_line_width;
+    // 声明参数内部存在强制堆叠的注解组时，参数列表也必须展开。
+    let nested_forced_break = has_forced_break(&args_doc);
     let mut indented: Doc = Doc::Concat(vec![Doc::Softline, args_doc]);
     for _ in 0..levels {
         indented = Doc::Indent(Box::new(indented));
@@ -600,29 +655,9 @@ fn parens_group_inner(items: Vec<Doc>, ctx: &Printer<'_>, levels: usize, use_fit
         Doc::Softline,
         Doc::Text(")".to_owned()),
     ]);
-    if use_fits {
-        Doc::Group {
-            doc: Box::new(body),
-            force_break,
-        }
-    } else if force_break {
-        Doc::Group {
-            doc: Box::new(body),
-            force_break: true,
-        }
-    } else {
-        let mut flat = Vec::new();
-        for (index, item) in items.into_iter().enumerate() {
-            if index > 0 {
-                flat.push(Doc::Text(", ".to_owned()));
-            }
-            flat.push(item);
-        }
-        Doc::Concat(vec![
-            Doc::Text("(".to_owned()),
-            Doc::Concat(flat),
-            Doc::Text(")".to_owned()),
-        ])
+    Doc::Group {
+        doc: Box::new(body),
+        force_break: force_break || nested_forced_break,
     }
 }
 

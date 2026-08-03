@@ -1,6 +1,6 @@
 //! 基于 tree-sitter CST 的格式化器（doc-model 布局）。
 //!
-//! 入口 [`print_source`]：解析源码 → 构建 Doc → 布局输出。
+//! 入口 [`print_source`]：接收已解析的 tree → 构建 Doc → 布局输出。
 //! 任一节点无法处理时返回 `None`，由上层报告为不支持的语法。
 
 mod comment;
@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 use tree_sitter::{Node, Parser};
 
 use crate::config::Config;
+use crate::util::{named_children, walk_named};
 
 use layout::Doc;
 use print::{children, print_node};
@@ -31,12 +32,11 @@ pub(super) struct Printer<'a> {
     pub absorbed_comments: HashSet<usize>,
 }
 
-pub(super) fn print_source(source: &str, config: &Config) -> Option<String> {
-    let mut parser = Parser::new();
-    parser
-        .set_language(&tree_sitter_java::LANGUAGE.into())
-        .ok()?;
-    let tree = parser.parse(source.as_bytes(), None)?;
+pub(super) fn print_source(
+    tree: &tree_sitter::Tree,
+    source: &str,
+    config: &Config,
+) -> Option<String> {
     let root = tree.root_node();
     if root.has_error() {
         return None;
@@ -149,20 +149,28 @@ fn same_line(source: &str, byte: usize, other: usize) -> bool {
 
 fn absorb_trailing_comment(source: &str, from: usize) -> usize {
     let mut byte = from.min(source.len());
-    loop {
+    while byte < source.len()
+        && source.as_bytes()[byte].is_ascii_whitespace()
+        && source.as_bytes()[byte] != b'\n'
+    {
+        byte += 1;
+    }
+    // 枚举常量等列表项：`,` 位于内容与行尾注释之间，跳过后再找 `//`。
+    if source.as_bytes().get(byte) == Some(&b',') {
+        byte += 1;
         while byte < source.len()
             && source.as_bytes()[byte].is_ascii_whitespace()
             && source.as_bytes()[byte] != b'\n'
         {
             byte += 1;
         }
-        if source[byte..].starts_with("//") {
-            return source[byte..]
-                .find('\n')
-                .map_or(source.len(), |index| byte + index);
-        }
-        return byte;
     }
+    if source[byte..].starts_with("//") {
+        return source[byte..]
+            .find('\n')
+            .map_or(source.len(), |index| byte + index);
+    }
+    byte
 }
 
 /// 定位第一个无法由 CST printer 处理的节点，用于错误报告。
@@ -223,6 +231,8 @@ fn is_handled_kind(kind: &str) -> bool {
                 | "dimensions_expr"
                 | "resource_specification"
                 | "resource"
+                | "string_fragment"
+                | "multiline_string_fragment"
         )
 }
 
@@ -252,7 +262,7 @@ fn ensure_one_final_newline(source: &str) -> String {
 /// 顶层二元/三元表达式中含 ≥2 个链式操作数时，这些链不参与链式排版（保持紧凑）。
 fn mixed_chain_heads(root: Node<'_>) -> HashSet<usize> {
     let mut heads = HashSet::new();
-    walk(root, &mut |node| {
+    walk_named(root, &mut |node| {
         if !matches!(node.kind(), "binary_expression" | "ternary_expression")
             || node.parent().is_some_and(|parent| {
                 matches!(parent.kind(), "binary_expression" | "ternary_expression")
@@ -274,7 +284,7 @@ fn mixed_chain_heads(root: Node<'_>) -> HashSet<usize> {
 fn collect_chain_operands<'a>(node: Node<'a>, operands: &mut Vec<Node<'a>>) {
     match node.kind() {
         "binary_expression" => {
-            for child in named_children_of(node) {
+            for child in named_children(node) {
                 if child.kind() == "binary_expression" {
                     collect_chain_operands(child, operands);
                 } else if chain_call_count(child) >= 2 {
@@ -283,7 +293,7 @@ fn collect_chain_operands<'a>(node: Node<'a>, operands: &mut Vec<Node<'a>>) {
             }
         }
         "ternary_expression" => {
-            for child in named_children_of(node) {
+            for child in named_children(node) {
                 if chain_call_count(child) >= 2 {
                     operands.push(child);
                 }
@@ -300,18 +310,4 @@ fn chain_call_count(node: Node<'_>) -> usize {
     }
     let object = node.child_by_field_name("object");
     object.map_or(0, chain_call_count) + usize::from(object.is_some())
-}
-
-fn named_children_of<'a>(node: Node<'a>) -> Vec<Node<'a>> {
-    let mut cursor = node.walk();
-    node.named_children(&mut cursor).collect()
-}
-
-fn walk<'a>(node: Node<'a>, callback: &mut impl FnMut(Node<'a>)) {
-    callback(node);
-    let mut cursor = node.walk();
-    let mut children = node.named_children(&mut cursor);
-    while let Some(child) = children.next() {
-        walk(child, callback);
-    }
 }

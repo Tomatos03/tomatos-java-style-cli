@@ -15,11 +15,6 @@ pub(super) fn children<'a>(node: Node<'a>, _ctx: &Printer<'_>) -> Vec<Node<'a>> 
     node.children(&mut cursor).collect()
 }
 
-pub(super) fn named_children<'a>(node: Node<'a>, _ctx: &Printer<'_>) -> Vec<Node<'a>> {
-    let mut cursor = node.walk();
-    node.named_children(&mut cursor).collect()
-}
-
 /// 通用分发：注释、表达式/类型、语句、声明。
 pub(super) fn print_node(node: Node<'_>, ctx: &Printer<'_>) -> Option<Doc> {
     let kind = node.kind();
@@ -326,6 +321,7 @@ pub(super) fn is_declaration_kind(kind: &str) -> bool {
             | "method_declaration"
             | "constructor_declaration"
             | "field_declaration"
+            | "constant_declaration"
             | "enum_constant"
             | "enum_body_declarations"
             | "class_body"
@@ -342,6 +338,7 @@ pub(super) fn is_declaration_kind(kind: &str) -> bool {
             | "import_declaration"
             | "superclass"
             | "super_interfaces"
+            | "extends_interfaces"
             | "permits"
             | "throws"
             | "exception_list"
@@ -373,7 +370,7 @@ pub(super) fn push_spaced(docs: &mut Vec<Doc>, doc: Doc) {
 pub(super) fn ends_with_newline(doc: &Doc) -> bool {
     match doc {
         Doc::Hardline => true,
-        Doc::Concat(docs) => docs.last().map_or(false, ends_with_newline),
+        Doc::Concat(docs) => docs.last().is_some_and(ends_with_newline),
         Doc::Text(text) => text.ends_with('\n'),
         _ => false,
     }
@@ -382,7 +379,7 @@ pub(super) fn ends_with_newline(doc: &Doc) -> bool {
 pub(super) fn ends_with_space(doc: &Doc) -> bool {
     match doc {
         Doc::Text(text) => text.ends_with(' '),
-        Doc::Concat(docs) => docs.last().map_or(false, ends_with_space),
+        Doc::Concat(docs) => docs.last().is_some_and(ends_with_space),
         _ => false,
     }
 }

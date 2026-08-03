@@ -1,5 +1,7 @@
 use tree_sitter::{Node, Parser};
 
+use crate::util::walk;
+
 #[derive(Debug, Clone)]
 pub struct MethodInfo {
     pub start: usize,
@@ -38,6 +40,11 @@ pub struct Tag {
 
 pub fn methods(source: &str) -> Option<Vec<MethodInfo>> {
     let tree = parse(source)?;
+    Some(methods_from_tree(&tree, source))
+}
+
+/// 使用调用方已解析的 tree 提取方法信息，避免对同一份源码重复解析。
+pub fn methods_from_tree(tree: &tree_sitter::Tree, source: &str) -> Vec<MethodInfo> {
     let comments = comment_nodes(tree.root_node());
     let mut result = Vec::new();
     walk(tree.root_node(), &mut |node| {
@@ -97,7 +104,7 @@ pub fn methods(source: &str) -> Option<Vec<MethodInfo>> {
             doc,
         });
     });
-    Some(result)
+    result
 }
 
 pub fn parse_javadoc(raw: &str) -> Javadoc {
@@ -153,13 +160,17 @@ pub fn format_javadoc(raw: &str, indent: usize, width: usize) -> String {
     let parsed = parse_javadoc(raw);
     let mut lines = Vec::new();
     let summary_lines = normalize_paragraphs(&parsed.summary);
-    for paragraph in summary_lines {
+    for (index, paragraph) in summary_lines.iter().enumerate() {
         if paragraph.is_empty() {
             if !lines.is_empty() && lines.last().is_some_and(|line: &String| !line.is_empty()) {
                 lines.push(String::new());
             }
         } else {
-            lines.extend(wrap_text(&paragraph, width.saturating_sub(indent + 3)));
+            lines.extend(wrap_paragraph(
+                paragraph,
+                width,
+                index + 1 == summary_lines.len(),
+            ));
         }
     }
     if !parsed.tags.is_empty() {
@@ -167,7 +178,7 @@ pub fn format_javadoc(raw: &str, indent: usize, width: usize) -> String {
             lines.push(String::new());
         }
         for tag in parsed.tags {
-            lines.extend(format_tag(&tag, width.saturating_sub(indent), indent));
+            lines.extend(format_tag(&tag, width));
         }
     }
     let prefix = " ".repeat(indent);
@@ -188,7 +199,31 @@ pub fn format_javadoc(raw: &str, indent: usize, width: usize) -> String {
     result
 }
 
-fn format_tag(tag: &Tag, width: usize, indent: usize) -> Vec<String> {
+/// 段落折行：内容先折行，再处理阅读器分段标记 `<p>`。
+/// 非末段的单行段落末尾追加一个 `<p>`；摘要末行/唯一一行不追加，已有尾部 `<p>` 一并移除
+/// （后面没有内容需要分段）；多行段落已有的尾部 `<p>` 追加到折行后的最后一行。
+fn wrap_paragraph(paragraph: &str, width: usize, is_last: bool) -> Vec<String> {
+    let trimmed = paragraph.trim_end();
+    let mut content = trimmed;
+    let mut trailing_p = false;
+    while let Some(rest) = content.strip_suffix("<p>") {
+        content = rest.trim_end();
+        trailing_p = true;
+    }
+    if content.is_empty() {
+        return vec!["<p>".to_owned()];
+    }
+    let mut wrapped = wrap_text(content, width);
+    if !is_last && (trailing_p || wrapped.len() == 1) {
+        wrapped
+            .last_mut()
+            .expect("wrap_text 至少返回一行")
+            .push_str(" <p>");
+    }
+    wrapped
+}
+
+fn format_tag(tag: &Tag, width: usize) -> Vec<String> {
     let label = if tag.subject.is_empty() {
         format!("@{}", tag.name)
     } else {
@@ -197,21 +232,18 @@ fn format_tag(tag: &Tag, width: usize, indent: usize) -> Vec<String> {
     if tag.description.is_empty() {
         return vec![label];
     }
-    let first_width = width.saturating_sub(3 + label.chars().count() + 1);
-    let continuation_width = width.saturating_sub(3 + label.chars().count() + 1);
-    let mut wrapped = wrap_text(&tag.description, first_width);
+    let description_width = width.saturating_sub(label.chars().count() + 1);
+    let mut wrapped = wrap_text(&tag.description, description_width);
     if wrapped.len() > 1 {
         let continuation = " ".repeat(label.chars().count() + 1);
         for line in wrapped.iter_mut().skip(1) {
-            if line.chars().count() > continuation_width {
-                // wrap_text already obeys this width; this branch documents the
-                // intentional no-token-breaking behavior for long words.
+            if line.chars().count() > description_width {
+                // wrap_text 已遵守宽度；长 token 保持整行不拆，不补续行缩进。
                 continue;
             }
             *line = format!("{continuation}{line}");
         }
     }
-    let _ = indent;
     wrapped.insert(0, label);
     let first_description = wrapped.remove(1);
     wrapped[0].push(' ');
@@ -219,21 +251,43 @@ fn format_tag(tag: &Tag, width: usize, indent: usize) -> Vec<String> {
     wrapped
 }
 
+/// 按“内容最大字符数”折行：`width` 指 ` * ` 之后的注释内容长度。
+///
+/// 默认在空白与中日韩字符边界折行；以下内容整体保持不拆开：
+/// - 英文单词/标识符（含驼峰与下划线）
+/// - 内联标签与引用（`{@link ...}`、`{@code ...}`、`{@value ...}` 等）
+/// - URL、限定名/泛型、方法引用（`Foo#bar(int)`）、数字与版本号、邮箱
+/// - 带空格的字符串字面量（`"..."`）
 fn wrap_text(text: &str, width: usize) -> Vec<String> {
     if text.is_empty() {
         return vec![String::new()];
     }
+    let atoms = javadoc_atoms(text);
     let mut result = Vec::new();
     let mut current = String::new();
-    for word in javadoc_words(text) {
+    let mut current_width = 0usize;
+    for atom in atoms {
+        let (piece, spaced) = match atom {
+            Atom::Cjk(ch, spaced) => (ch.to_string(), spaced),
+            Atom::Word(word, spaced) => (word, spaced),
+        };
+        let piece_width = piece.chars().count();
         if current.is_empty() {
-            current.push_str(&word);
-        } else if current.chars().count() + 1 + word.chars().count() <= width {
-            current.push(' ');
-            current.push_str(&word);
+            current.push_str(&piece);
+            current_width = piece_width;
         } else {
-            result.push(current);
-            current = word;
+            let space = usize::from(spaced);
+            if current_width + space + piece_width <= width {
+                if spaced {
+                    current.push(' ');
+                }
+                current.push_str(&piece);
+                current_width += space + piece_width;
+            } else {
+                result.push(current);
+                current = piece;
+                current_width = piece_width;
+            }
         }
     }
     if !current.is_empty() {
@@ -242,43 +296,111 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
     result
 }
 
-fn javadoc_words(text: &str) -> Vec<String> {
+/// 折行单元：`Cjk` 为可逐字折行的中日韩字符，`Word` 为内部不可拆分的整体 token。
+enum Atom {
+    Cjk(char, bool),
+    Word(String, bool),
+}
+
+fn javadoc_atoms(text: &str) -> Vec<Atom> {
     let chars: Vec<char> = text.chars().collect();
-    let mut words = Vec::new();
+    let mut atoms = Vec::new();
     let mut index = 0;
+    let mut spaced = false;
     while index < chars.len() {
-        while index < chars.len() && chars[index].is_whitespace() {
+        if chars[index].is_whitespace() {
+            spaced = true;
             index += 1;
+            continue;
         }
-        if index == chars.len() {
-            break;
-        }
-        let start = index;
-        if chars[index] == '{' && chars.get(index + 1) == Some(&'@') {
-            let mut depth = 0;
+        // 内联标签 { @... }：整体作为一个原子，尾随的非空白/非中日韩字符一并保留。
+        if inline_tag_at(&chars, index) {
+            let start = index;
+            let mut depth: usize = 0;
             while index < chars.len() {
-                if chars[index] == '{' {
-                    depth += 1;
-                } else if chars[index] == '}' {
-                    depth -= 1;
-                    if depth == 0 {
-                        index += 1;
-                        break;
+                match chars[index] {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            index += 1;
+                            break;
+                        }
                     }
+                    _ => {}
                 }
                 index += 1;
             }
-            while index < chars.len() && !chars[index].is_whitespace() {
+            while index < chars.len() && !chars[index].is_whitespace() && !is_cjk(chars[index]) {
                 index += 1;
             }
-        } else {
-            while index < chars.len() && !chars[index].is_whitespace() {
-                index += 1;
-            }
+            atoms.push(Atom::Word(chars[start..index].iter().collect(), spaced));
+            spaced = false;
+            continue;
         }
-        words.push(chars[start..index].iter().collect());
+        // 带空格的字符串字面量："..." 整体不拆。
+        if chars[index] == '"' {
+            let start = index;
+            index += 1;
+            while index < chars.len() && chars[index] != '"' {
+                index += 1;
+            }
+            if index < chars.len() {
+                index += 1;
+            }
+            atoms.push(Atom::Word(chars[start..index].iter().collect(), spaced));
+            spaced = false;
+            continue;
+        }
+        // 中日韩字符：每个字符都是独立可折行单元。
+        if is_cjk(chars[index]) {
+            // CJK 标点前不插入空格（中文排版规范），避免出现“文本 。”这种写法。
+            atoms.push(Atom::Cjk(
+                chars[index],
+                spaced && !is_cjk_punctuation(chars[index]),
+            ));
+            spaced = false;
+            index += 1;
+            continue;
+        }
+        // 普通连续串（英文单词、URL、限定名、数字、版本号等）整体不拆。
+        let start = index;
+        while index < chars.len()
+            && !chars[index].is_whitespace()
+            && !is_cjk(chars[index])
+            && !inline_tag_at(&chars, index)
+            && chars[index] != '"'
+        {
+            index += 1;
+        }
+        atoms.push(Atom::Word(chars[start..index].iter().collect(), spaced));
+        spaced = false;
     }
-    words
+    atoms
+}
+
+fn inline_tag_at(chars: &[char], index: usize) -> bool {
+    chars[index] == '{' && chars.get(index + 1) == Some(&'@')
+}
+
+/// 中日韩字符：表意文字（含扩展区）、假名、谚文，以及 CJK/全角标点。
+fn is_cjk(ch: char) -> bool {
+    matches!(ch as u32,
+        0x3000..=0x303F // CJK 标点（全角空格、顿号、句号等）
+            | 0x3040..=0x30FF // 平假名/片假名
+            | 0x31F0..=0x31FF // 片假名扩展
+            | 0x3400..=0x4DBF // 扩展 A
+            | 0x4E00..=0x9FFF // 基本区
+            | 0xAC00..=0xD7AF // 谚文音节
+            | 0xF900..=0xFAFF // 兼容表意文字
+            | 0xFF00..=0xFFEF // 全角形式（全角逗号、句号、括号等）
+            | 0x20000..=0x2A6DF // 扩展 B
+            | 0x2A700..=0x2B73F // 扩展 C
+            | 0x2B740..=0x2B81F // 扩展 D
+            | 0x2B820..=0x2CEAF // 扩展 E
+            | 0x2CEB0..=0x2EBEF // 扩展 F
+            | 0x30000..=0x3134F // 扩展 G
+    )
 }
 
 fn normalize_paragraphs(summary: &str) -> Vec<String> {
@@ -288,18 +410,30 @@ fn normalize_paragraphs(summary: &str) -> Vec<String> {
         let line = line.trim();
         if line.is_empty() {
             if !paragraph.is_empty() {
-                result.push(paragraph.join(" "));
+                result.push(join_paragraph(&paragraph));
                 paragraph.clear();
             }
             if result.last().is_some_and(|line: &String| !line.is_empty()) {
                 result.push(String::new());
             }
         } else {
-            paragraph.push(line);
+            // 阅读器分段标记 <p>：删除原标记并结束当前段落，之后由 wrap_paragraph
+            // 在段落末尾追加 <p>。兼容独立成行、行尾与行中三种写法，保证重排后幂等。
+            let segments: Vec<&str> = line.split("<p>").collect();
+            for (index, segment) in segments.iter().enumerate() {
+                let segment = segment.trim();
+                if !segment.is_empty() {
+                    paragraph.push(segment.to_owned());
+                }
+                if index + 1 < segments.len() && !paragraph.is_empty() {
+                    result.push(format!("{} <p>", join_paragraph(&paragraph)));
+                    paragraph.clear();
+                }
+            }
         }
     }
     if !paragraph.is_empty() {
-        result.push(paragraph.join(" "));
+        result.push(join_paragraph(&paragraph));
     }
     while result.first().is_some_and(String::is_empty) {
         result.remove(0);
@@ -308,6 +442,28 @@ fn normalize_paragraphs(summary: &str) -> Vec<String> {
         result.pop();
     }
     result
+}
+
+/// 将段落各行合并为一段：行首为 CJK 标点时不再插入空格，
+/// 避免断行后的句号、逗号等与正文之间出现多余空格。
+fn join_paragraph(paragraph: &[String]) -> String {
+    let mut text = String::new();
+    for (index, part) in paragraph.iter().enumerate() {
+        if index > 0 && !part.chars().next().is_some_and(is_cjk_punctuation) {
+            text.push(' ');
+        }
+        text.push_str(part);
+    }
+    text
+}
+
+fn is_cjk_punctuation(ch: char) -> bool {
+    matches!(ch as u32,
+        0x3000..=0x303F // CJK 符号与标点
+            | 0xFF01..=0xFF0F // 全角标点：！＂＃＄％＆＇（）＊＋，－．／
+            | 0xFF1A..=0xFF1F // ：；＜＝＞？＠
+            | 0xFF5B..=0xFF65 // ［＼］＾＿｀｛｜｝～・
+    )
 }
 
 fn parse_content(standard: bool, content: &str) -> Javadoc {
@@ -479,14 +635,6 @@ fn parse(source: &str) -> Option<tree_sitter::Tree> {
         .set_language(&tree_sitter_java::LANGUAGE.into())
         .ok()?;
     parser.parse(source.as_bytes(), None)
-}
-
-fn walk<'a>(node: Node<'a>, callback: &mut impl FnMut(Node<'a>)) {
-    callback(node);
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        walk(child, callback);
-    }
 }
 
 pub fn simple_type_name(value: &str) -> &str {

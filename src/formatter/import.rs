@@ -1,4 +1,85 @@
-pub(super) fn normalize_imports(source: &str, project_packages: &[String]) -> String {
+use std::collections::HashSet;
+
+use tree_sitter::{Node, Tree};
+
+use crate::util::group_import;
+
+/// 文件中实际出现过的标识符与注释文本，用于判断 import 是否被引用。
+#[derive(Debug, Default)]
+pub(super) struct Usage {
+    identifiers: HashSet<String>,
+    comments: Vec<String>,
+}
+
+impl Usage {
+    fn contains(&self, name: &str) -> bool {
+        self.identifiers.contains(name)
+            || self
+                .comments
+                .iter()
+                .any(|comment| contains_word(comment, name))
+    }
+}
+
+/// 收集源码中出现的标识符与注释文本，跳过 import/package 声明自身。
+pub(super) fn collect_usage(source: &str, tree: &Tree) -> Usage {
+    let mut usage = Usage::default();
+    collect_usage_node(
+        tree.root_node(),
+        source,
+        &mut usage.identifiers,
+        &mut usage.comments,
+    );
+    usage
+}
+
+fn collect_usage_node<'a>(
+    node: Node<'a>,
+    source: &'a str,
+    identifiers: &mut HashSet<String>,
+    comments: &mut Vec<String>,
+) {
+    if matches!(node.kind(), "import_declaration" | "package_declaration") {
+        return;
+    }
+    match node.kind() {
+        "identifier" | "type_identifier" => {
+            if let Ok(text) = node.utf8_text(source.as_bytes()) {
+                identifiers.insert(text.to_owned());
+            }
+        }
+        "line_comment" | "block_comment" => {
+            if let Ok(text) = node.utf8_text(source.as_bytes()) {
+                comments.push(text.to_owned());
+            }
+        }
+        _ => {}
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        collect_usage_node(child, source, identifiers, comments);
+    }
+}
+
+/// 判断 `name` 是否以独立词的形式出现在文本中（两侧不是标识符字符）。
+fn contains_word(text: &str, name: &str) -> bool {
+    text.match_indices(name).any(|(start, _)| {
+        let end = start + name.len();
+        let before = text[..start].chars().next_back();
+        let after = text[end..].chars().next();
+        !before.is_some_and(is_identifier_char) && !after.is_some_and(is_identifier_char)
+    })
+}
+
+fn is_identifier_char(character: char) -> bool {
+    character.is_alphanumeric() || character == '_' || character == '$'
+}
+
+pub(super) fn normalize_imports(
+    source: &str,
+    project_packages: &[String],
+    usage: &Usage,
+) -> String {
     let lines: Vec<&str> = source.lines().collect();
     let mut imports = Vec::new();
     let mut import_indices = Vec::new();
@@ -16,10 +97,13 @@ pub(super) fn normalize_imports(source: &str, project_packages: &[String]) -> St
             let (is_static, path) = value
                 .strip_prefix("static ")
                 .map_or((false, value), |path| (true, path));
-            imports.push(Import {
+            let import = Import {
                 is_static,
                 path: path.to_owned(),
-            });
+            };
+            if import.is_wildcard() || usage.contains(import.simple_name()) {
+                imports.push(import);
+            }
             import_indices.push(index);
             continue;
         }
@@ -32,7 +116,7 @@ pub(super) fn normalize_imports(source: &str, project_packages: &[String]) -> St
             in_header = false;
         }
     }
-    if imports.is_empty() {
+    if import_indices.is_empty() {
         return source.to_owned();
     }
 
@@ -49,8 +133,12 @@ pub(super) fn normalize_imports(source: &str, project_packages: &[String]) -> St
         return source.to_owned();
     }
     imports.sort_by(|left, right| {
-        import_group(left, project_packages)
-            .cmp(&import_group(right, project_packages))
+        group_import(&left.path, project_packages, left.is_static)
+            .cmp(&group_import(
+                &right.path,
+                project_packages,
+                right.is_static,
+            ))
             .then(left.path.cmp(&right.path))
     });
     let mut result = String::new();
@@ -62,8 +150,12 @@ pub(super) fn normalize_imports(source: &str, project_packages: &[String]) -> St
             }
             for (position, group) in imports.iter().enumerate() {
                 if position > 0
-                    && import_group(group, project_packages)
-                        != import_group(&imports[position - 1], project_packages)
+                    && group_import(&group.path, project_packages, group.is_static)
+                        != group_import(
+                            &imports[position - 1].path,
+                            project_packages,
+                            imports[position - 1].is_static,
+                        )
                 {
                     result.push('\n');
                 }
@@ -74,7 +166,9 @@ pub(super) fn normalize_imports(source: &str, project_packages: &[String]) -> St
                 result.push_str(&group.path);
                 result.push_str(";\n");
             }
-            result.push('\n');
+            if !imports.is_empty() {
+                result.push('\n');
+            }
         }
         if import_indices.contains(&index) {
             continue;
@@ -110,43 +204,18 @@ struct Import {
     path: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct ImportGroup {
-    is_static: bool,
-    category: u8,
-    project_index: usize,
+impl Import {
+    fn is_wildcard(&self) -> bool {
+        self.path.ends_with(".*")
+    }
+
+    fn simple_name(&self) -> &str {
+        self.path.rsplit('.').next().unwrap_or(&self.path)
+    }
 }
 
 fn is_package_line(line: &str) -> bool {
     line.starts_with("package ") && line.ends_with(';')
-}
-
-fn import_group(import: &Import, project_packages: &[String]) -> ImportGroup {
-    if is_jdk_import(&import.path) {
-        ImportGroup {
-            is_static: import.is_static,
-            category: 0,
-            project_index: 0,
-        }
-    } else if let Some(project_index) = project_packages.iter().position(|package| {
-        import.path == *package || import.path.starts_with(&format!("{package}."))
-    }) {
-        ImportGroup {
-            is_static: import.is_static,
-            category: 2,
-            project_index,
-        }
-    } else {
-        ImportGroup {
-            is_static: import.is_static,
-            category: 1,
-            project_index: 0,
-        }
-    }
-}
-
-fn is_jdk_import(path: &str) -> bool {
-    path.starts_with("java.") || path.starts_with("javax.")
 }
 
 fn is_comment_line(line: &str) -> bool {

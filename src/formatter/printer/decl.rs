@@ -5,9 +5,9 @@ use tree_sitter::Node;
 use super::Printer;
 use super::layout::Doc;
 use super::print::{
-    brace_block, children, implementation_body_doc, named_children, node_text, print_node,
-    push_spaced,
+    brace_block, children, implementation_body_doc, node_text, print_node, push_spaced,
 };
+use crate::util::named_children;
 
 pub(super) fn print_decl(node: Node<'_>, ctx: &Printer<'_>) -> Option<Doc> {
     match node.kind() {
@@ -29,6 +29,7 @@ pub(super) fn print_decl(node: Node<'_>, ctx: &Printer<'_>) -> Option<Doc> {
         "static_initializer" => static_initializer_doc(node, ctx),
         "annotation_type_element_declaration" => annotation_type_element_declaration_doc(node, ctx),
         "field_declaration" => field_declaration_doc(node, ctx),
+        "constant_declaration" => field_declaration_doc(node, ctx),
         "enum_constant" => enum_constant_doc(node, ctx),
         "enum_body_declarations" => enum_body_declarations_doc(node, ctx),
         "class_body" | "interface_body" | "annotation_type_body" => {
@@ -41,13 +42,14 @@ pub(super) fn print_decl(node: Node<'_>, ctx: &Printer<'_>) -> Option<Doc> {
         "element_value_pair" => element_value_pair_doc(node, ctx),
         "element_value_array_initializer" => super::expr::array_initializer_doc(node, ctx),
         "formal_parameters" => formal_parameters_doc(node, ctx),
-        "formal_parameter" => formal_parameter_doc(node, ctx),
+        "formal_parameter" => formal_parameter_doc(node, ctx, false),
         "spread_parameter" => spread_parameter_doc(node, ctx),
         "modifiers" => modifiers_doc(node, ctx),
         "marker_annotation" | "annotation" => annotation_doc(node, ctx),
         "package_declaration" | "import_declaration" => Some(Doc::Text(node_text(node, ctx))),
         "superclass" => superclass_doc(node, ctx),
         "super_interfaces" => super_interfaces_doc(node, ctx),
+        "extends_interfaces" => extends_interfaces_doc(node, ctx),
         "permits" => permits_doc(node, ctx),
         "throws" => throws_doc(node, ctx),
         "exception_list" | "type_list" => type_list_doc(node, ctx),
@@ -158,16 +160,25 @@ fn enum_body_doc(node: Node<'_>, ctx: &Printer<'_>) -> Option<Doc> {
     let mut prev_end = open.end_byte();
     let mut first = true;
     let mut last_constant = false;
+    let mut appended_comma = false;
     for item in items {
+        // 已被前一项原文（pass-through 语句）吸收的注释不再输出。
+        if matches!(item.kind(), "line_comment" | "block_comment")
+            && (item.start_byte() < prev_end || ctx.absorbed_comments.contains(&item.id()))
+        {
+            prev_end = prev_end.max(item.end_byte());
+            continue;
+        }
         match item.kind() {
             "," => continue,
             "enum_body_declarations" => {
                 // 常量列表由 `;` 收尾：去掉上一个常量后的逗号。
-                if last_constant {
+                if last_constant && appended_comma {
                     docs.pop();
                 }
                 docs.push(enum_body_declarations_doc(*item, ctx)?);
                 last_constant = false;
+                appended_comma = false;
                 prev_end = item.end_byte();
                 continue;
             }
@@ -180,17 +191,27 @@ fn enum_body_doc(node: Node<'_>, ctx: &Printer<'_>) -> Option<Doc> {
         let doc = print_node(*item, ctx)?;
         if item.kind() == "enum_constant" {
             docs.push(doc);
-            docs.push(Doc::Text(",".to_owned()));
+            // 行尾注释被吸收时已包含逗号（`A(1),  // note`），避免重复追加。
+            if !raw_absorbs_comma(*item, ctx) {
+                docs.push(Doc::Text(",".to_owned()));
+                appended_comma = true;
+            } else {
+                appended_comma = false;
+            }
             last_constant = true;
         } else {
             docs.push(doc);
             last_constant = false;
+            appended_comma = false;
         }
         prev_end = item.end_byte();
         first = false;
     }
     // 去除最后一个常量后的逗号（A, B }），保留源中的结尾逗号。
-    if last_constant && !source_has_trailing_comma(ctx.source, prev_end, close.start_byte()) {
+    if last_constant
+        && appended_comma
+        && !source_has_trailing_comma(ctx.source, prev_end, close.start_byte())
+    {
         docs.pop();
     }
     Some(Doc::Concat(vec![
@@ -199,6 +220,16 @@ fn enum_body_doc(node: Node<'_>, ctx: &Printer<'_>) -> Option<Doc> {
         Doc::Hardline,
         Doc::Text("}".to_owned()),
     ]))
+}
+
+/// 枚举常量被行尾注释吸收时，吸收文本是否已包含尾随逗号（如 `A(1),  // note`）。
+fn raw_absorbs_comma(node: Node<'_>, ctx: &Printer<'_>) -> bool {
+    let Some(&end) = ctx.line_comment_ends.get(&node.id()) else {
+        return false;
+    };
+    ctx.source[node.end_byte()..end]
+        .trim_start()
+        .starts_with(',')
 }
 
 fn enum_body_declarations_doc(node: Node<'_>, ctx: &Printer<'_>) -> Option<Doc> {
@@ -265,11 +296,21 @@ fn member_declaration_doc(node: Node<'_>, ctx: &Printer<'_>, body_kind: &str) ->
             ";" => semicolon = true,
             "modifiers" => parts.push(modifiers_doc(child, ctx)?),
             "formal_parameters" => {
-                let items = named_children(child, ctx)
+                let param_nodes = named_children(child);
+                let any_stacked = param_nodes
+                    .iter()
+                    .any(|param| parameter_annotation_stacked(*param, ctx));
+                let items = param_nodes
                     .into_iter()
-                    .map(|param| print_node(param, ctx))
+                    .map(|param| {
+                        if param.kind() == "formal_parameter" {
+                            formal_parameter_doc(param, ctx, any_stacked)
+                        } else {
+                            print_node(param, ctx)
+                        }
+                    })
                     .collect::<Option<Vec<_>>>()?;
-                params = Some(super::expr::parens_group_declaration(items, ctx, 1));
+                params = Some(super::expr::parens_group_declaration(items, ctx, 2));
             }
             "throws" => throws = Some(print_node(child, ctx)?),
             _ => parts.push(print_node(child, ctx)?),
@@ -336,22 +377,80 @@ fn enum_constant_doc(node: Node<'_>, ctx: &Printer<'_>) -> Option<Doc> {
 }
 
 fn formal_parameters_doc(node: Node<'_>, ctx: &Printer<'_>) -> Option<Doc> {
-    let items = named_children(node, ctx)
+    let param_nodes = named_children(node);
+    let any_stacked = param_nodes
+        .iter()
+        .any(|param| parameter_annotation_stacked(*param, ctx));
+    let items = param_nodes
         .into_iter()
-        .map(|param| print_node(param, ctx))
+        .map(|param| {
+            if param.kind() == "formal_parameter" {
+                formal_parameter_doc(param, ctx, any_stacked)
+            } else {
+                print_node(param, ctx)
+            }
+        })
         .collect::<Option<Vec<_>>>()?;
-    Some(super::expr::parens_group_declaration(items, ctx, 1))
+    Some(super::expr::parens_group_declaration(items, ctx, 2))
 }
 
-fn formal_parameter_doc(node: Node<'_>, ctx: &Printer<'_>) -> Option<Doc> {
-    let mut parts = Vec::new();
+/// 参数在源码中是否已将注解与变量声明分两行（注解在上、声明在下）。
+fn parameter_annotation_stacked(node: Node<'_>, ctx: &Printer<'_>) -> bool {
+    let mut last_annotation: Option<Node<'_>> = None;
+    let mut first_rest: Option<Node<'_>> = None;
     for child in children(node, ctx) {
-        match child.kind() {
-            "modifiers" => parts.push(modifiers_doc_inline(child, ctx)?),
-            _ => parts.push(print_node(child, ctx)?),
+        if child.kind() == "modifiers" {
+            for modifier in children(child, ctx) {
+                if matches!(modifier.kind(), "marker_annotation" | "annotation") {
+                    last_annotation = Some(modifier);
+                }
+            }
+        } else if first_rest.is_none() {
+            first_rest = Some(child);
         }
     }
-    Some(join_parts(parts))
+    if let (Some(annotation), Some(rest)) = (last_annotation, first_rest) {
+        return ctx.source[annotation.end_byte()..rest.start_byte()].contains('\n');
+    }
+    false
+}
+
+fn formal_parameter_doc(node: Node<'_>, ctx: &Printer<'_>, force_stack: bool) -> Option<Doc> {
+    let mut annotations = Vec::new();
+    let mut rest = Vec::new();
+    for child in children(node, ctx) {
+        match child.kind() {
+            "modifiers" => {
+                for modifier in children(child, ctx) {
+                    if matches!(modifier.kind(), "marker_annotation" | "annotation") {
+                        annotations.push(annotation_doc(modifier, ctx)?);
+                    } else {
+                        rest.push(Doc::Text(node_text(modifier, ctx)));
+                    }
+                }
+            }
+            _ => rest.push(print_node(child, ctx)?),
+        }
+    }
+    if annotations.is_empty() {
+        return Some(join_parts(rest));
+    }
+    // 参数行超宽时：注解单独一行、变量声明换行跟在下面；
+    // 注解行本身超宽时由其参数组自行展开（再超宽则不再处理）。
+    let mut parts = Vec::new();
+    for (index, annotation) in annotations.into_iter().enumerate() {
+        if index > 0 {
+            parts.push(Doc::Line);
+        }
+        parts.push(annotation);
+    }
+    // 平排时输出空格，断行时换到下一行。
+    parts.push(Doc::Line);
+    parts.push(join_parts(rest));
+    Some(Doc::Group {
+        doc: Box::new(Doc::Concat(parts)),
+        force_break: force_stack,
+    })
 }
 
 fn spread_parameter_doc(node: Node<'_>, ctx: &Printer<'_>) -> Option<Doc> {
@@ -563,6 +662,16 @@ fn super_interfaces_doc(node: Node<'_>, ctx: &Printer<'_>) -> Option<Doc> {
     Some(Doc::Concat(docs))
 }
 
+fn extends_interfaces_doc(node: Node<'_>, ctx: &Printer<'_>) -> Option<Doc> {
+    let mut docs = vec![Doc::Text("extends ".to_owned())];
+    for child in children(node, ctx) {
+        if child.kind() != "extends" {
+            docs.push(print_node(child, ctx)?);
+        }
+    }
+    Some(Doc::Concat(docs))
+}
+
 fn permits_doc(node: Node<'_>, ctx: &Printer<'_>) -> Option<Doc> {
     let mut docs = vec![Doc::Text("permits ".to_owned())];
     for child in children(node, ctx) {
@@ -625,7 +734,7 @@ pub(super) fn join_parts(parts: Vec<Doc>) -> Doc {
 pub(super) fn ends_with_newline(doc: &Doc) -> bool {
     match doc {
         Doc::Hardline => true,
-        Doc::Concat(docs) => docs.last().map_or(false, ends_with_newline),
+        Doc::Concat(docs) => docs.last().is_some_and(ends_with_newline),
         Doc::Text(text) => text.ends_with('\n'),
         _ => false,
     }
